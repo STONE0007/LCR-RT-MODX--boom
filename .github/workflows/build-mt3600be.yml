@@ -8,8 +8,8 @@ on:
         description: '开启 SSH 远程调试 (true/false)'
         required: false
         default: 'false'
-  schedule:
-    - cron: '37 18 * * *'
+#  schedule:
+  #  - cron: '37 18 * * *'
 
 jobs:
   check:
