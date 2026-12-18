@@ -37,7 +37,7 @@ uci commit dhcp
 uci set firewall.@defaults[0].flow_offloading='0'
 uci set firewall.@defaults[0].flow_offloading_hw='0'
 for zone in $(uci show firewall 2>/dev/null | grep "\.name='wan'" | cut -d'.' -f2); do
-    uci set "firewall.${zone}.mtu_fix='1'"
+    uci set firewall."${zone}".mtu_fix='1'
 done
 uci commit firewall
 
