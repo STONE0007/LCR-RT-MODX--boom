@@ -84,7 +84,7 @@ for KCONFIG in $KCONFIGS; do
     done
 done
 
-# 5. 下载 kenzok8/openwrt-honk 对应版本 aarch64_cortex-a53 APK 安装包
+# 5. 下载 kenzok8/openwrt-honk 对应版本 aarch64_cortex-a53 APK 安装包及签名公钥
 echo "=== 正在从 kenzok8/openwrt-honk 下载 Honk 软件包 (${HONK_TAG:-latest}) ==="
 rm -rf honk_apks
 mkdir -p honk_apks files/usr/share/honk
@@ -103,9 +103,13 @@ for f in honk_apks/*-aarch64_cortex-a53.apk; do
     [ -f "$f" ] && mv -f "$f" "${f%-aarch64_cortex-a53.apk}.apk"
 done
 
+# 提前下载独立子源脚本与验签公钥，避免编译尾声受外部网络波动影响
 curl -fsSL https://down.dllkids.xyz/openwrt-feed/openwrt-feed-setup.sh \
     -o files/usr/share/honk/openwrt-feed-setup.sh
 chmod 755 files/usr/share/honk/openwrt-feed-setup.sh
+
+curl -fsSL https://down.dllkids.xyz/openwrt-feed/keys/dllkids-feed.pub.pem \
+    -o honk_apks/dllkids-feed.pub.pem
 
 echo "=== 已规范化命名的 Honk APK 列表 ==="
 ls -lh honk_apks/*.apk
@@ -143,8 +147,7 @@ done
 
 echo ">>> 正在向 rootfs 注入 Honk 独立子源与 ECDSA 验签公钥..."
 mkdir -p "$TARGET_DIR/etc/apk/keys" "$TARGET_DIR/etc/apk/repositories.d"
-curl -fsSL https://down.dllkids.xyz/openwrt-feed/keys/dllkids-feed.pub.pem \
-    -o "$TARGET_DIR/etc/apk/keys/dllkids-feed.pub.pem"
+cp -f "$TOPDIR/honk_apks/dllkids-feed.pub.pem" "$TARGET_DIR/etc/apk/keys/dllkids-feed.pub.pem"
 echo "https://down.dllkids.xyz/openwrt-feed/honk/25.12/aarch64_cortex-a53/packages.adb" \
     > "$TARGET_DIR/etc/apk/repositories.d/honk.list"
 
@@ -167,13 +170,57 @@ fi
 # 7. 确保 uci-defaults 具备可执行权限
 chmod +x files/etc/uci-defaults/* 2>/dev/null || true
 
-# 8. 强制锁定 Honk 运行底座依赖并执行双次 defconfig + 白名单纯净校验
+# 8. 自动同步上游 Honk Makefile 依赖 + 强制锁定已知底座依赖（防止上游新增依赖导致编完报错）
+echo "=== 正在从上游 Makefile 自动提取 Honk / LuCI 运行时依赖 ==="
+python3 - "${HONK_TAG:-main}" << 'PYEOF' >> .config
+import re, sys, urllib.request
+
+tag = sys.argv[1]
+paths = ["honk/Makefile", "luci-app-honk/Makefile"]
+skip = {"honk", "luci-app-honk", "vmlinux-btf", "libc", "libgcc", "librt", "libpthread"}
+pkgs = set()
+
+for path in paths:
+    text = None
+    for ref in (tag, "main"):
+        url = f"https://raw.githubusercontent.com/kenzok8/openwrt-honk/{ref}/{path}"
+        try:
+            text = urllib.request.urlopen(url, timeout=20).read().decode("utf-8", "ignore")
+            break
+        except Exception as e:
+            print(f"# [warn] 拉取 {url} 失败: {e}", file=sys.stderr)
+    if not text:
+        continue
+    text = re.sub(r"\\\r?\n", " ", text)
+    for line in text.splitlines():
+        if re.match(r"^\s*(LUCI_)?DEPENDS\s*[:+?]?=", line):
+            rhs = line.split("=", 1)[1]
+            for token in rhs.split():
+                if not token.startswith("+"):
+                    continue
+                token = token.lstrip("+")
+                if ":" in token:
+                    cond, dep = token.rsplit(":", 1)
+                    if any(k in cond for k in ("!", "IPV6", "LINUX_6_6")):
+                        continue
+                    token = dep
+                token = re.sub(r"[<>=@].*$", "", token).strip()
+                if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", token) and token not in skip:
+                    pkgs.add(token)
+
+for p in sorted(pkgs):
+    print(f"CONFIG_PACKAGE_{p}=y")
+    print(f"  + auto-dep from upstream Makefile: {p}", file=sys.stderr)
+PYEOF
+
 cat >> .config << 'EOF'
 CONFIG_KERNEL_NET_NS=y
 CONFIG_KERNEL_FUNCTION_TRACER=y
 CONFIG_KERNEL_DYNAMIC_FTRACE=y
 CONFIG_PACKAGE_ca-bundle=y
 CONFIG_PACKAGE_cgi-io=y
+CONFIG_PACKAGE_ucode-mod-socket=y
+CONFIG_PACKAGE_usign=y
 CONFIG_PACKAGE_coreutils=y
 CONFIG_PACKAGE_coreutils-stat=y
 CONFIG_PACKAGE_sqlite3-cli=y
@@ -218,4 +265,4 @@ fi
 make defconfig
 
 echo "=== 最终确认：保留的 LuCI 组件与 Honk 核心依赖 ==="
-grep "=y" .config | grep -E "CONFIG_PACKAGE_(luci-(app|theme|compat|lua)|kmod-(sched-bpf|nft-queue|veth)|coreutils-stat|sqlite3-cli|ip-full)"
+grep "=y" .config | grep -E "CONFIG_PACKAGE_(luci-(app|theme|compat|lua)|kmod-(sched-bpf|nft-queue|veth)|coreutils-stat|sqlite3-cli|ip-full|ucode-mod-socket|usign)"
