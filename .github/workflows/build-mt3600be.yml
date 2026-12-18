@@ -1,46 +1,54 @@
-name: Build 大脚板 daede
+name: Build GL-MT3600BE ImmortalWrt 25.12 (Honk)
 
 on:
   repository_dispatch:
   workflow_dispatch:
     inputs:
       ssh:
-        description: '开启 SSH 远程调试 (true/false)'
+        description: '开启 SSH 远程调试 (make menuconfig 并自动保存 .config)'
         required: false
         default: 'false'
 #  schedule:
-  #  - cron: '37 18 * * *'
+#    - cron: '37 18 * * *'
+
+env:
+  REPO_URL: https://github.com/immortalwrt/immortalwrt
+  REPO_BRANCH: openwrt-25.12
+  TZ: Asia/Shanghai
 
 jobs:
   check:
     runs-on: ubuntu-latest
     outputs:
       should_build: ${{ steps.check_upstream.outputs.should_build }}
-      upstream_commit: ${{ steps.check_upstream.outputs.upstream_commit }}
+      honk_tag: ${{ steps.check_upstream.outputs.honk_tag }}
     steps:
       - name: 检出当前仓库
         uses: actions/checkout@v4
 
-      - name: 探测上游 kenzok8/openwrt-daede 最新 Commit
+      - name: 探测上游 kenzok8/openwrt-honk 最新正式版 Release
         id: check_upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          UPSTREAM_COMMIT=$(git ls-remote https://github.com/kenzok8/openwrt-daede.git HEAD | awk '{print $1}')
-          echo "上游最新 Commit: $UPSTREAM_COMMIT"
+          # gh release view 默认只取最新正式版（自动跳过 linux66 预发布通道）
+          UPSTREAM_TAG=$(gh release view -R kenzok8/openwrt-honk --json tagName -q .tagName)
+          echo "上游 Honk 最新正式版: $UPSTREAM_TAG"
 
-          LOCAL_COMMIT=""
-          if [ -f "daede.hash" ]; then
-            LOCAL_COMMIT=$(cat daede.hash | tr -d '[:space:]')
+          LOCAL_TAG=""
+          if [ -f "honk.tag" ]; then
+            LOCAL_TAG=$(tr -d '[:space:]' < honk.tag)
           fi
-          echo "本地上次 Commit: $LOCAL_COMMIT"
+          echo "本地上次构建版本: $LOCAL_TAG"
 
-          if [ "${{ github.event_name }}" = "schedule" ] && [ "$UPSTREAM_COMMIT" = "$LOCAL_COMMIT" ]; then
-            echo "上游未更新，跳过编译。"
-            echo "should_build=false" >> $GITHUB_OUTPUT
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$UPSTREAM_TAG" = "$LOCAL_TAG" ]; then
+            echo "上游 Honk 未更新，跳过定时编译。"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
             echo "检测到新版本（或手动触发），准备编译！"
-            echo "should_build=true" >> $GITHUB_OUTPUT
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
-          echo "upstream_commit=$UPSTREAM_COMMIT" >> $GITHUB_OUTPUT
+          echo "honk_tag=$UPSTREAM_TAG" >> "$GITHUB_OUTPUT"
 
   build:
     needs: check
@@ -62,206 +70,53 @@ jobs:
           sudo apt-get clean
 
       - name: 安装 OpenWrt 与 eBPF 编译依赖
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
           sudo apt-get update
           sudo apt-get install -y ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
             bzip2 ccache cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib g++-multilib \
-            git gperf haveged help2man intltool libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev \
+            git gperf haveged help2man intltool jq libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev \
             libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
             libssl-dev libtool lrzsz genisoimage msmtp ninja-build p7zip p7zip-full patch pkgconf python3 \
             python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion swig texinfo \
             uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev clang llvm lld bpfcc-tools libbpf-dev dwarves
           sudo ln -sf /usr/bin/clang /clang
           sudo ln -sf /usr/bin/llvm-dis /llvm-dis
+          sudo timedatectl set-timezone "$TZ"
 
-      - name: 拉取源码与配置 Feeds
+      - name: 拉取 ImmortalWrt 25.12 源码
         run: |
-          git clone --depth 1 https://github.com/KaguyaRing/openwrt-custom-gl-mt3600be.git openwrt
+          df -hT
+          git clone --depth 1 -b "$REPO_BRANCH" "$REPO_URL" openwrt
+
+      - name: 执行 DIY-1（前置清理与主题拉取）
+        run: |
+          chmod +x scripts/diy-part1.sh
           cd openwrt
-          
-          # 1. 剔除旧版 daed_repo，拉取全新独立包，并剥离 Makefile 对 v2ray-geoip/geosite 的强依赖绑定
-          sed -i '/daed_repo/d' feeds.conf.default 2>/dev/null || true
-          rm -rf package/openwrt-daede package/dae package/daed package/luci-app-daede
-          git clone --depth 1 https://github.com/kenzok8/openwrt-daede.git package/openwrt-daede
-          find package/openwrt-daede/ -name "Makefile" -exec sed -i 's/+v2ray-geoip//g; s/+v2ray-geosite//g' {} + 2>/dev/null || true
+          "$GITHUB_WORKSPACE/scripts/diy-part1.sh"
 
-          # 2. 源头拦截：彻底清除底包内预置的 OpenClash 与 AdGuardHome 源码
-          rm -rf package/*openclash* feeds/*/*openclash* package/*adguardhome* feeds/*/*adguardhome* 2>/dev/null || true
-          sed -i '/openclash/d' feeds.conf.default 2>/dev/null || true
-          
-          # 3. 卸载冲突包并更新 Feeds
-          ./scripts/feeds uninstall luci-app-daede daed dae adguardhome luci-app-adguardhome 2>/dev/null || true
+      - name: 更新并安装 Feeds
+        run: |
+          cd openwrt
           ./scripts/feeds update -a
-
-          # 4. 彻底抹除 Bootstrap 源码，让全系统彻底失去 Bootstrap 痕迹
+          # 彻底抹除 Bootstrap 主题源码并将 collections 指向 Aurora
           rm -rf feeds/luci/themes/luci-theme-bootstrap
           find feeds/luci/collections/ -name "Makefile" -exec sed -i 's/luci-theme-bootstrap/luci-theme-aurora/g' {} + 2>/dev/null || true
-
-          # 5. 安装基础 feeds 依赖
           ./scripts/feeds install -a -f
           ./scripts/feeds install -p luci -f luci-compat luci-lua-runtime
 
-          # 6. 核心修复：直接克隆 Aurora 到 package/ 目录，打通软链接并修复 npm 依赖冲突
-          rm -rf package/luci-theme-aurora package/luci-app-aurora-config
-          git clone --depth 1 https://github.com/eamonxg/luci-theme-aurora.git package/luci-theme-aurora
-          git clone --depth 1 https://github.com/eamonxg/luci-app-aurora-config.git package/luci-app-aurora-config
-          
-          ln -sf $(pwd)/feeds/luci/luci.mk $(pwd)/luci.mk
-          ln -sf $(pwd)/feeds/luci/luci.mk $(pwd)/package/luci.mk
-          sed -i 's|\.\./\.\./luci\.mk|\$(TOPDIR)/feeds/luci/luci.mk|g' package/luci-theme-aurora/Makefile 2>/dev/null || true
-          sed -i 's|\.\./\.\./luci\.mk|\$(TOPDIR)/feeds/luci/luci.mk|g' package/luci-app-aurora-config/Makefile 2>/dev/null || true
-          sed -i 's/npm install/npm install --legacy-peer-deps/g' package/luci-theme-aurora/Makefile 2>/dev/null || true
-
-          # 7. 升级 Go 编译器并全局递归解除 GOTOOLCHAIN=local 限制（自动拉取 go 1.27+）
-          rm -rf feeds/packages/lang/golang
-          git clone --depth 1 https://github.com/sbwml/packages_lang_golang -b 26.x feeds/packages/lang/golang
-          ./scripts/feeds install -f -p packages golang
-          grep -rl "GOTOOLCHAIN=local" feeds/packages/lang/golang/ | xargs sed -i 's/GOTOOLCHAIN=local/GOTOOLCHAIN=auto/g'
-
-      - name: 注入满血 eBPF、内核原生 BTF 与事件追踪调优
+      - name: 载入配置并执行 DIY-2（内核调优、Honk 注入与白名单净化）
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HONK_TAG: ${{ needs.check.outputs.honk_tag }}
         run: |
+          [ -d "files" ] && cp -r files/ openwrt/files/
+          [ -f ".config" ] && cp -f .config openwrt/.config
+          chmod +x scripts/diy-part2.sh
           cd openwrt
-          KCONFIGS=$(ls target/linux/mediatek/filogic/config-* 2>/dev/null)
-          for KCONFIG in $KCONFIGS; do
-            # 1. 切换抢占模型为低延迟桌面级（Preemptible Kernel）
-            sed -i 's/CONFIG_PREEMPT_NONE=y/# CONFIG_PREEMPT_NONE is not set/g' "$KCONFIG"
-            sed -i 's/CONFIG_PREEMPT_VOLUNTARY=y/# CONFIG_PREEMPT_VOLUNTARY is not set/g' "$KCONFIG"
-            grep -qF "CONFIG_PREEMPT=y" "$KCONFIG" || echo "CONFIG_PREEMPT=y" >> "$KCONFIG"
-            grep -qF "CONFIG_PREEMPTION=y" "$KCONFIG" || echo "CONFIG_PREEMPTION=y" >> "$KCONFIG"
+          "$GITHUB_WORKSPACE/scripts/diy-part2.sh"
 
-            # 2. 锁定 BBR 为默认 TCP 拥塞控制算法
-            sed -i 's/CONFIG_DEFAULT_CUBIC=y/# CONFIG_DEFAULT_CUBIC is not set/g' "$KCONFIG"
-            sed -i 's/CONFIG_DEFAULT_TCP_CONG="cubic"/CONFIG_DEFAULT_TCP_CONG="bbr"/g' "$KCONFIG"
-            for cfg in "CONFIG_TCP_CONG_ADVANCED=y" "CONFIG_TCP_CONG_BBR=y" "CONFIG_DEFAULT_BBR=y" 'CONFIG_DEFAULT_TCP_CONG="bbr"'; do
-              sed -i "s/# ${cfg} is not set//g" "$KCONFIG"
-              grep -qF "${cfg}" "$KCONFIG" || echo "${cfg}" >> "$KCONFIG"
-            done
-
-            # 3. 锁定 FQ 为默认队列调度器
-            sed -i 's/CONFIG_DEFAULT_FQ_CODEL=y/# CONFIG_DEFAULT_FQ_CODEL is not set/g' "$KCONFIG"
-            sed -i 's/CONFIG_DEFAULT_PFIFO_FAST=y/# CONFIG_DEFAULT_PFIFO_FAST is not set/g' "$KCONFIG"
-            sed -i 's/CONFIG_DEFAULT_NET_SCH="fq_codel"/CONFIG_DEFAULT_NET_SCH="fq"/g' "$KCONFIG"
-            sed -i 's/CONFIG_DEFAULT_NET_SCH="pfifo_fast"/CONFIG_DEFAULT_NET_SCH="fq"/g' "$KCONFIG"
-            for cfg in "CONFIG_NET_SCH_FQ=y" "CONFIG_NET_SCH_DEFAULT=y" "CONFIG_DEFAULT_FQ=y" 'CONFIG_DEFAULT_NET_SCH="fq"'; do
-              sed -i "s/# ${cfg} is not set//g" "$KCONFIG"
-              grep -qF "${cfg}" "$KCONFIG" || echo "${cfg}" >> "$KCONFIG"
-            done
-
-            # 4. 强制开启内核原生 BTF 字典、eBPF JIT 加速与模块签名豁免（已剔除 CONFIG_IKHEADERS）
-            sed -i 's/CONFIG_DEBUG_INFO_REDUCED=y/# CONFIG_DEBUG_INFO_REDUCED is not set/g' "$KCONFIG"
-            sed -i 's/CONFIG_DEBUG_INFO_SPLIT=y/# CONFIG_DEBUG_INFO_SPLIT is not set/g' "$KCONFIG"
-            for cfg in \
-              "CONFIG_BPF" "CONFIG_BPF_SYSCALL" "CONFIG_BPF_JIT" \
-              "CONFIG_DEBUG_INFO" "CONFIG_DEBUG_INFO_BTF" "CONFIG_DEBUG_INFO_BTF_MODULES" \
-              "CONFIG_MODULE_ALLOW_BTF_MISMATCH"; do
-              sed -i "s/# ${cfg} is not set//g" "$KCONFIG"
-              grep -qF "${cfg}=y" "$KCONFIG" || echo "${cfg}=y" >> "$KCONFIG"
-            done
-            echo "CONFIG_MODULE_SIG=n" >> "$KCONFIG"
-
-            # 5. 注入 BPF 事件追踪与探针（消除 bpf_get_current_task 警告）
-            for cfg in \
-              "CONFIG_BPF_EVENTS" "CONFIG_BPF_STREAM_PARSER" "CONFIG_PERF_EVENTS" \
-              "CONFIG_KPROBES" "CONFIG_KPROBE_EVENTS" \
-              "CONFIG_TRACING" "CONFIG_FTRACE" "CONFIG_GENERIC_TRACER" "CONFIG_KALLSYMS_ALL"; do
-              sed -i "s/# ${cfg} is not set//g" "$KCONFIG"
-              grep -qF "${cfg}=y" "$KCONFIG" || echo "${cfg}=y" >> "$KCONFIG"
-            done
-
-            # 6. 注入 XDP、Netkit、cgroup eBPF、套接字监控等底层支持
-            for cfg in \
-              "CONFIG_XDP_SOCKETS" \
-              "CONFIG_IKCONFIG" "CONFIG_IKCONFIG_PROC" \
-              "CONFIG_CGROUPS" "CONFIG_CGROUP_CPUACCT" "CONFIG_CGROUP_BPF" "CONFIG_SOCK_CGROUP_DATA" \
-              "CONFIG_INET_DIAG" "CONFIG_INET_UDP_DIAG" "CONFIG_INET_DIAG_DESTROY" \
-              "CONFIG_NETKIT" \
-              "CONFIG_NET_ACT_BPF" "CONFIG_NET_CLS_BPF" "CONFIG_NET_CLS_ACT" \
-              "CONFIG_NF_CONNTRACK_MARK" "CONFIG_NFT_TPROXY" "CONFIG_NFT_SOCKET" "CONFIG_NFT_FIB"; do
-              sed -i "s/# ${cfg} is not set//g" "$KCONFIG"
-              grep -qF "${cfg}=y" "$KCONFIG" || echo "${cfg}=y" >> "$KCONFIG"
-            done
-          done
-
-      - name: 载入预设、注入 RPCD 权限补丁与纯净白名单拦截
-        run: |
-          if [ -d "files" ]; then
-            cp -r files/ openwrt/files/
-          fi
-          
-          # 预置 luci-app-daede 的 rpcd 读写权限白名单（解决网页保存配置提示无权限）
-          mkdir -p openwrt/files/usr/share/rpcd/acl.d
-          cat > openwrt/files/usr/share/rpcd/acl.d/luci-app-daede-fix.json << 'EOF'
-          {
-            "luci-app-daede": {
-              "description": "Grant file access to dae config",
-              "read": {
-                "file": {
-                  "/etc/dae/*": [ "read" ]
-                }
-              },
-              "write": {
-                "file": {
-                  "/etc/dae/*": [ "write" ]
-                }
-              }
-            }
-          }
-          EOF
-
-          if [ -f ".config" ]; then
-            cp .config openwrt/.config
-          fi
-          cd openwrt
-          
-          # 抹除 bpf.mk 内部的 /invalid 回退路径
-          sed -i 's|LLVM_PATH:=.*|LLVM_PATH:=/usr/bin|g' include/bpf.mk 2>/dev/null || true
-          
-          # 1. 首次 defconfig：展开基础依赖树
-          make defconfig
-
-          # 2. 严格执行白名单过滤（支持 APK 架构下的 package-manager）
-          PROTECT_LIST="luci-app-daede|luci-app-firewall|luci-app-package-manager|luci-app-aurora-config|zoneinfo-asia"
-          echo "=== 正在扫描并清理多余的非必要应用 ==="
-          REMOVED_PLUGINS=()
-          for pkg in $(grep "=y" .config | grep "^CONFIG_PACKAGE_luci-app-" | grep -v -E "$PROTECT_LIST" | cut -d'=' -f1); do
-              REMOVED_PLUGINS+=("$pkg")
-              sed -i "/${pkg}/d" .config
-              echo "# ${pkg} is not set" >> .config
-          done
-
-          # 3. 强制剔除重型二进制、OpenSSL、v2ray 分流库、独立字典包与 Bootstrap
-          for extra_pkg in \
-              "CONFIG_PACKAGE_ruby" \
-              "CONFIG_PACKAGE_openclash-core" "CONFIG_PACKAGE_luci-app-openclash" \
-              "CONFIG_PACKAGE_vmlinux-btf" \
-              "CONFIG_PACKAGE_adguardhome" "CONFIG_PACKAGE_luci-app-adguardhome" \
-              "CONFIG_PACKAGE_luci-theme-bootstrap" \
-              "CONFIG_PACKAGE_v2ray-geoip" "CONFIG_PACKAGE_v2ray-geosite" \
-              "CONFIG_PACKAGE_libopenssl" "CONFIG_LIBCURL_OPENSSL" "CONFIG_LIBCURL_TLS_SRP"; do
-              if grep -q "${extra_pkg}=y" .config; then
-                  REMOVED_PLUGINS+=("$extra_pkg")
-                  sed -i "/${extra_pkg}/d" .config
-                  echo "# ${extra_pkg} is not set" >> .config
-              fi
-          done
-
-          if [ ${#REMOVED_PLUGINS[@]} -gt 0 ]; then
-              echo "🚨 以下多余第三方组件已被剔除："
-              for item in "${REMOVED_PLUGINS[@]}"; do
-                  echo "   - $item"
-              done
-          else
-              echo "✨ 未发现多余第三方插件，配置保持纯净！"
-          fi
-
-          # 4. 二次 defconfig：固化纯净配置
-          make defconfig
-
-          # 5. 打印确认保留的应用与主题
-          echo "=== 最终确认：保留的 LuCI 应用与主题 ==="
-          grep "=y" .config | grep -E "CONFIG_PACKAGE_luci-(app|theme|compat|lua)"
-
-      # 1. 稳定版 Upterm SSH 远程调试
       - name: SSH 远程调试 (Upterm)
         uses: owenthereal/action-upterm@v1.15.0
         if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh != 'false') || contains(github.event.action, 'ssh')
@@ -269,19 +124,18 @@ jobs:
           upterm-version: 'v0.29.0'
           limit-access-to-actor: true
 
-      # 2. SSH 调试结束后自动将 menuconfig 变更推回仓库
-      - name: 自动保存提取的新配置到仓库
+      - name: 自动保存 SSH Menuconfig 变更到仓库
         if: (github.event.inputs.ssh == 'true' && github.event.inputs.ssh != 'false') || contains(github.event.action, 'ssh')
         run: |
           cd openwrt
-          ./scripts/diffconfig.sh > $GITHUB_WORKSPACE/.config
-          cd $GITHUB_WORKSPACE
+          ./scripts/diffconfig.sh > "$GITHUB_WORKSPACE/.config"
+          cd "$GITHUB_WORKSPACE"
           if ! git diff --quiet .config; then
-            echo "检测到配置有更新，正在推送回仓库..."
+            echo "检测到 .config 有更新，正在推送回仓库..."
             git config --local user.email "github-actions[bot]@users.noreply.github.com"
             git config --local user.name "github-actions[bot]"
             git add .config
-            git commit -m "Update .config via SSH Menuconfig"
+            git commit -m "chore: update .config via SSH menuconfig"
             git push
           else
             echo "配置未发生变化，跳过推送。"
@@ -294,57 +148,95 @@ jobs:
           find dl -size -1024c -exec ls -l {} \;
           find dl -size -1024c -exec rm -f {} \;
 
-      - name: 全速冲刺多线程编译
+      - name: 全速多线程编译
+        id: compile
         run: |
           cd openwrt
+          echo "使用 $(nproc) 线程开始编译..."
           make -j$(nproc) || make -j1 || make -j1 V=s
+          echo "status=success" >> "$GITHUB_OUTPUT"
 
-      - name: 提取固件并生成版本变量
+      - name: 检查磁盘占用
+        if: (!cancelled())
+        run: df -hT
+
+      - name: 整理并规范化固件产物
         id: organize
+        if: steps.compile.outputs.status == 'success' && !cancelled()
         run: |
           cd openwrt/bin/targets/mediatek/filogic/
-          FIRMWARE=$(ls *gl-mt3600be-squashfs-sysupgrade.bin | head -n 1)
+          mkdir -p "$GITHUB_WORKSPACE/release"
+          rm -rf packages
+
           export TZ='Asia/Shanghai'
-          
+          DATE_STR=$(date +%Y%m%d)
           TAG_NAME="v$(date +%Y.%m.%d-%H%M)"
-          [ $(date +%H) -lt 12 ] && AP="上午" || AP="下午"
-          RELEASE_NAME="GL-MT3600BE 满血 daede 固件 ($(date +%Y-%m-%d) ${AP})"
-          FILE_NAME="daede-$(date +%Y%m%d)-${AP}$(date +%I%M).bin"
-          mv "$FIRMWARE" "$FILE_NAME"
-          
-          echo "tag_name=${TAG_NAME}" >> $GITHUB_OUTPUT
-          echo "release_name=${RELEASE_NAME}" >> $GITHUB_OUTPUT
-          echo "firmware_path=openwrt/bin/targets/mediatek/filogic/${FILE_NAME}" >> $GITHUB_OUTPUT
-          echo "firmware_name=${FILE_NAME}" >> $GITHUB_OUTPUT
+          [ "$(date +%H)" -lt 12 ] && AP="上午" || AP="下午"
+
+          for file in *glinet*mt3600be* *gl-mt3600be*; do
+            [ -f "$file" ] || continue
+            if [[ "$file" == *"sysupgrade"* ]]; then
+              EXT="${file##*.}"
+              cp -f "$file" "$GITHUB_WORKSPACE/release/ImmortalWrt-25.12-GL-MT3600BE-honk-sysupgrade-${DATE_STR}.${EXT}"
+            elif [[ "$file" == *"initramfs"* ]]; then
+              EXT="${file##*.}"
+              cp -f "$file" "$GITHUB_WORKSPACE/release/ImmortalWrt-25.12-GL-MT3600BE-honk-recovery-initramfs-${DATE_STR}.${EXT}"
+            else
+              cp -f "$file" "$GITHUB_WORKSPACE/release/"
+            fi
+          done
+
+          [ -f sha256sums ] && cp -f sha256sums "$GITHUB_WORKSPACE/release/sha256sums-${DATE_STR}.txt"
+          [ -f config.buildinfo ] && cp -f config.buildinfo "$GITHUB_WORKSPACE/release/config.buildinfo"
+
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "release_name=GL-MT3600BE ImmortalWrt 25.12 Honk 主路由固件 ($(date +%Y-%m-%d) ${AP})" >> "$GITHUB_OUTPUT"
+          echo "release_date=$(date +'%Y-%m-%d %H:%M')" >> "$GITHUB_OUTPUT"
+          echo "release_dir=$GITHUB_WORKSPACE/release" >> "$GITHUB_OUTPUT"
+
+          echo "=== 即将发布的固件清单 ==="
+          ls -lh "$GITHUB_WORKSPACE/release/"
 
       - name: 上传固件至 Artifacts
         uses: actions/upload-artifact@v4
+        if: steps.compile.outputs.status == 'success' && !cancelled()
         with:
-          name: ${{ steps.organize.outputs.firmware_name }}
-          path: ${{ steps.organize.outputs.firmware_path }}
+          name: GL-MT3600BE-Honk-${{ steps.organize.outputs.tag_name }}
+          path: ${{ steps.organize.outputs.release_dir }}
           retention-days: 3
 
-      - name: 自动发布固件至 GitHub Releases
+      - name: 发布至 GitHub Releases
         uses: softprops/action-gh-release@v2
+        if: steps.compile.outputs.status == 'success' && !cancelled()
         with:
           tag_name: ${{ steps.organize.outputs.tag_name }}
           name: ${{ steps.organize.outputs.release_name }}
           body: |
-            ### 固件配置说明
-            * **核心内核**：集成 dae + daed 双完全体（支持 Netkit 虚拟网卡通道 + RPCD 权限免报错补丁）
-            * **包管理架构**：全面适配 OpenWrt SNAPSHOT 原生 APK 规范
-            * **内核 BTF**：原生内置 `/sys/kernel/btf/vmlinux` 核心字典、eBPF JIT 加速与 BPF 事件追踪
-            * **视觉界面**：独占集成 Aurora 磨砂极简主题及配套中文设置面板，彻底剥除 Bootstrap
-            * **底层调优**：开启 XDP 快车道、桌面低延迟抢占模型（Preemptible）、256MB ZRAM 内存压缩、BBR + FQ 拥塞队列
-            * **纯净瘦身**：彻底剔除 AdGuardHome、OpenClash、OpenSSL 冗余库、IKHEADERS 与内置 Geo 库，体积精确回归 ~46MB 黄金容量
-            * **上游版本**：`kenzok8/openwrt-daede` commit: `${{ needs.check.outputs.upstream_commit }}`
-          files: ${{ steps.organize.outputs.firmware_path }}
+            ### 固件特性与刷机说明
+            * **适配机型**：GL.iNet GL-MT3600BE (MediaTek MT7987A 四核 / Wi-Fi 7 / 512MB RAM)
+            * **底层系统**：ImmortalWrt 25.12 (Linux 6.12 + 原生 APKv3)
+            * **核心代理**：Honk (Rust eBPF 透明代理) + Doona Web 面板 + `luci-app-honk`
+            * **上游版本**：`kenzok8/openwrt-honk` `${{ needs.check.outputs.honk_tag }}`（已预置独立 Honk 子源，支持 LuCI 一键安全更新）
+            * **主路由专项优化**：
+              * 全核数据包分流（`packet_steering=2`）+ 关闭软硬件流加速确保 eBPF 完整接管
+              * 桌面低延迟内核抢占（`PREEMPT`）+ 内核原生 BTF + Netkit/XDP/Kprobes + `BBR + FQ`
+              * 256MB ZRAM（`lzo-rle` 匹配内核配置）+ 512MB 内存安全 `nf_conntrack` 与 6MB 滑动窗口
+              * 全局禁用 IPv6（含 LAN RA/DHCPv6 与 WAN6）+ WAN 侧 MSS 钳制（适配无线中继/双层 NAT/PPPoE）
+              * 独占 Aurora 磨砂中文主题，彻底剔除 Bootstrap 与冗余插件
+            * **文件选刷**：
+              * `*sysupgrade.bin`：日常正式刷入（跨底包切换建议**不保留配置**）
+              * `*recovery-initramfs.*`：U-Boot 内存应急救砖固件
+            * **构建时间**：${{ steps.organize.outputs.release_date }}
+          files: ${{ steps.organize.outputs.release_dir }}/*
 
-      - name: 同步记录最新 Commit 哈希到仓库
+      - name: 同步记录最新 Honk 版本到仓库
+        if: steps.compile.outputs.status == 'success' && !cancelled()
         run: |
-          echo "${{ needs.check.outputs.upstream_commit }}" > daede.hash
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add daede.hash
-          git commit -m "chore: sync upstream daede commit ${{ needs.check.outputs.upstream_commit }}" || true
-          git push || true
+          echo "${{ needs.check.outputs.honk_tag }}" > honk.tag
+          if ! git diff --quiet honk.tag 2>/dev/null || [ -n "$(git status --porcelain honk.tag)" ]; then
+            git config --local user.email "github-actions[bot]@users.noreply.github.com"
+            git config --local user.name "github-actions[bot]"
+            git add honk.tag
+            git commit -m "chore: sync upstream honk release ${{ needs.check.outputs.honk_tag }}"
+            git push
+          fi
