@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# 1. 锁定 Aurora 磨砂主题与简体中文（彻底清除 Bootstrap 残留节点）
+# 1. 锁定 Aurora 磨砂主题与简体中文（清除 Bootstrap 残留）
 uci set luci.main.mediaurlbase='/luci-static/aurora'
 uci set luci.main.resourcebase='/luci-static/resources'
 uci set luci.themes.Aurora='/luci-static/aurora'
@@ -8,28 +8,50 @@ uci delete luci.themes.Bootstrap 2>/dev/null || true
 uci set luci.main.lang='zh_cn'
 uci commit luci
 
-# 2. 设置时区为亚洲上海（CST-8）与 NTP 授时
+# 2. 设置亚洲上海时区与国内低延迟 NTP
 uci set system.@system[0].timezone='CST-8'
 uci set system.@system[0].zonename='Asia/Shanghai'
 uci delete system.@system[0].ntp_server 2>/dev/null || true
 uci add_list system.@system[0].ntp_server='ntp.aliyun.com'
 uci add_list system.@system[0].ntp_server='time1.cloud.tencent.com'
 
-# 3. 内存 ZRAM 压缩配置（移植 TR3000 256MB 满血低延迟方案）
+# 3. 内存 ZRAM 配置（修复为 lzo-rle，与内核 CONFIG_KERNEL_ZRAM_DEF_COMP_LZORLE 对齐）
 uci set system.@system[0].zram_size_mb='256'
-uci set system.@system[0].zram_comp_algo='lz4'
+uci set system.@system[0].zram_comp_algo='lzo-rle'
 uci set system.@system[0].zram_priority='100'
 uci commit system
 
-# 4. 必须彻底关闭硬件/软件流加速（确保 eBPF / Netkit 完整接管数据流量）
+# 4. 主路由多核负载均衡（MT7987A 四核全开分流）并禁用 wan6
+uci set network.globals.packet_steering='2'
+uci set network.globals.packet_steering_flows='128'
+uci set network.wan6.disabled='1' 2>/dev/null || true
+uci commit network
+
+# 5. 主路由关闭 LAN 侧 IPv6 广播（防客户端获取无效 IPv6 绕行）
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.lan.ndp='disabled'
+uci commit dhcp
+
+# 6. 关闭软/硬件流加速确保 eBPF/Netkit 完整接管；开启 WAN 侧 MSS 钳制适配中继/拨号
 uci set firewall.@defaults[0].flow_offloading='0'
 uci set firewall.@defaults[0].flow_offloading_hw='0'
+for zone in $(uci show firewall 2>/dev/null | grep "\.name='wan'" | cut -d'.' -f2); do
+    uci set "firewall.${zone}.mtu_fix='1'"
+done
 uci commit firewall
 
-# 5. 立即加载 sysctl.conf 网络与 BBR 调优参数
-sysctl -p 2>/dev/null || true
+# 7. 初始化 BPF 文件系统、加载 Honk 核心模块并规范目录权限
+mkdir -p /sys/fs/bpf /etc/honk /var/lib/honk
+mountpoint -q /sys/fs/bpf || mount -t bpf bpf /sys/fs/bpf 2>/dev/null || true
+for mod in cls_bpf act_bpf veth nfnetlink_queue nft_queue; do
+    modprobe "$mod" 2>/dev/null || true
+done
+chmod 700 /etc/honk /var/lib/honk
+chmod 755 /etc/init.d/honk /usr/bin/honk* /usr/share/honk/*.sh /usr/libexec/rpcd/* 2>/dev/null || true
 
-# 6. 清理 LuCI 界面缓存
+# 8. 加载 sysctl.conf 与清理 LuCI 缓存
+sysctl -p 2>/dev/null || true
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache
 
 exit 0
